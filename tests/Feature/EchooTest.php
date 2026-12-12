@@ -1,9 +1,11 @@
 <?php
 
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
 use LaraZeus\Echoo\Forms\Components\Echoo;
 use League\Flysystem\UnableToCheckFileExistence;
 use Livewire\Features\SupportFileUploads\FileNotPreviewableException;
@@ -150,7 +152,7 @@ it('handles dehydrate with temporary uploaded file', function () {
 
     $tempFile = Mockery::mock(TemporaryUploadedFile::class);
     $tempFile->shouldReceive('exists')->andReturn(true);
-    $tempFile->shouldReceive('getClientOriginalExtension')->andReturn('mp3');
+    $tempFile->shouldReceive('getMimeType')->andReturn('audio/mpeg');
     $tempFile->shouldReceive('storeAs')->andReturn('recordings/mocked-file.mp3');
 
     $property = new ReflectionProperty($component, 'dehydrateStateUsing');
@@ -346,7 +348,7 @@ it('deletes old file when replacing recording on a record', function () {
 
     $tempFile = Mockery::mock(TemporaryUploadedFile::class);
     $tempFile->shouldReceive('exists')->andReturn(true);
-    $tempFile->shouldReceive('getClientOriginalExtension')->andReturn('wav');
+    $tempFile->shouldReceive('getMimeType')->andReturn('audio/wav');
     $tempFile->shouldReceive('storeAs')->andReturn('recordings/new.wav');
 
     $component = Echoo::make('audio')
@@ -433,4 +435,205 @@ it('deletes old file for nested attribute name', function () {
 
     expect($dehydrated)->toBeNull()
         ->and(Storage::disk('public')->exists('recordings/nested-old.mp3'))->toBeFalse();
+});
+
+it('rejects non-audio uploads during validation and dehydration', function (string $filename, string $mimeType) {
+    Storage::fake('public');
+
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $tempFile = Mockery::mock(TemporaryUploadedFile::class);
+    $tempFile->shouldReceive('isValid')->andReturn(true);
+    $tempFile->shouldReceive('exists')->andReturn(true);
+    $tempFile->shouldReceive('getMimeType')->andReturn($mimeType);
+    $tempFile->shouldNotReceive('storeAs');
+
+    $validator = Validator::make(
+        ['audio' => $tempFile],
+        ['audio' => $component->getValidationRules()],
+    );
+
+    expect($validator->fails())->toBeTrue();
+
+    $property = new ReflectionProperty($component, 'dehydrateStateUsing');
+    $property->setAccessible(true);
+    $modifier = $property->getValue($component)->bindTo($component, $component);
+
+    expect($modifier($tempFile))->toBeNull()
+        ->and(Storage::disk('public')->allFiles('recordings'))->toBeEmpty();
+})->with([
+    'php script' => ['shell.php', 'application/x-php'],
+    'text php' => ['shell.php', 'text/x-php'],
+    'plain text' => ['notes.txt', 'text/plain'],
+    'html file' => ['payload.html', 'text/html'],
+    'svg file' => ['xss.svg', 'image/svg+xml'],
+    'octet stream' => ['payload.bin', 'application/octet-stream'],
+]);
+
+it('ignores client extension and derives extension from validated audio mime type', function (string $mimeType, string $expectedExtension) {
+    Storage::fake('public');
+
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $tempFile = Mockery::mock(TemporaryUploadedFile::class);
+    $tempFile->shouldReceive('isValid')->andReturn(true);
+    $tempFile->shouldReceive('exists')->andReturn(true);
+    $tempFile->shouldReceive('getMimeType')->andReturn($mimeType);
+    $tempFile->shouldNotReceive('getClientOriginalExtension');
+    $tempFile->shouldReceive('storeAs')
+        ->once()
+        ->withArgs(function (string $directory, string $filename, string $disk) use ($expectedExtension): bool {
+            return $directory === 'recordings'
+                && $disk === 'public'
+                && str_ends_with($filename, '.' . $expectedExtension)
+                && ! str_ends_with($filename, '.php');
+        })
+        ->andReturnUsing(fn (string $directory, string $filename) => $directory . '/' . $filename);
+
+    $validator = Validator::make(
+        ['audio' => $tempFile],
+        ['audio' => $component->getValidationRules()],
+    );
+
+    expect($validator->passes())->toBeTrue();
+
+    $property = new ReflectionProperty($component, 'dehydrateStateUsing');
+    $property->setAccessible(true);
+    $modifier = $property->getValue($component)->bindTo($component, $component);
+
+    $dehydrated = $modifier($tempFile);
+
+    expect($dehydrated)->toStartWith('recordings/')
+        ->and($dehydrated)->toEndWith('.' . $expectedExtension);
+})->with([
+    'wav' => ['audio/wav', 'wav'],
+    'webm audio' => ['audio/webm;codecs=opus', 'webm'],
+    'webm container' => ['video/webm', 'webm'],
+    'ogg' => ['audio/ogg', 'ogg'],
+    'mp3' => ['audio/mpeg', 'mp3'],
+]);
+
+it('allows existing stored audio paths during validation', function () {
+    Storage::fake('public');
+    Storage::disk('public')->put('recordings/existing.wav', 'audio data');
+
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $validator = Validator::make(
+        ['audio' => 'recordings/existing.wav'],
+        ['audio' => $component->getValidationRules()],
+    );
+
+    expect($validator->passes())->toBeTrue();
+});
+
+it('fails validation when temporary uploaded file existence check throws', function () {
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $tempFile = Mockery::mock(TemporaryUploadedFile::class);
+    $tempFile->shouldReceive('isValid')->andReturn(true);
+    $tempFile->shouldReceive('exists')->andThrow(new UnableToCheckFileExistence);
+
+    $validator = Validator::make(
+        ['audio' => $tempFile],
+        ['audio' => $component->getValidationRules()],
+    );
+
+    expect($validator->fails())->toBeTrue();
+});
+
+it('returns null during dehydration for non-file non-string state and invalid livewire payload', function () {
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $property = new ReflectionProperty($component, 'dehydrateStateUsing');
+    $property->setAccessible(true);
+    $modifier = $property->getValue($component)->bindTo($component, $component);
+
+    expect($modifier(123))->toBeNull()
+        ->and($modifier(['invalid' => 'payload']))->toBeNull();
+});
+
+it('returns null during dehydration when storeAs fails to return a string path', function () {
+    Storage::fake('public');
+
+    $component = Echoo::make('audio')->disk('public')->directory('recordings');
+
+    $tempFile = Mockery::mock(TemporaryUploadedFile::class);
+    $tempFile->shouldReceive('exists')->andReturn(true);
+    $tempFile->shouldReceive('getMimeType')->andReturn('audio/wav');
+    $tempFile->shouldReceive('storeAs')->andReturn(false);
+
+    $property = new ReflectionProperty($component, 'dehydrateStateUsing');
+    $property->setAccessible(true);
+    $modifier = $property->getValue($component)->bindTo($component, $component);
+
+    expect($modifier($tempFile))->toBeNull();
+});
+
+it('ignores blank file when deleting uploaded file', function () {
+    $deleted = false;
+    $component = Echoo::make('audio')
+        ->deleteUploadedFileUsing(function () use (&$deleted): void {
+            $deleted = true;
+        });
+
+    $result = $component->deleteUploadedFile('');
+
+    expect($result)->toBe($component)
+        ->and($deleted)->toBeFalse();
+});
+
+it('resolves original audio path from non-model record and ignores url original values', function () {
+    Storage::fake('public');
+    Storage::disk('public')->put('recordings/object-old.mp3', 'old audio');
+
+    $componentWithObjectRecord = new class('audio') extends Echoo
+    {
+        public function getRecord(bool $withContainerRecord = true): Model | array | null
+        {
+            return ['audio' => 'recordings/object-old.mp3'];
+        }
+    };
+    $componentWithObjectRecord->disk('public')->directory('recordings')->configure();
+
+    $property = new ReflectionProperty($componentWithObjectRecord, 'dehydrateStateUsing');
+    $property->setAccessible(true);
+    $modifier = $property->getValue($componentWithObjectRecord)->bindTo($componentWithObjectRecord, $componentWithObjectRecord);
+
+    expect($modifier(null))->toBeNull()
+        ->and(Storage::disk('public')->exists('recordings/object-old.mp3'))->toBeFalse();
+
+    $recordWithUrl = new TestAudioRecord(['audio' => 'https://example.com/audio.mp3']);
+    $recordWithUrl->syncOriginal();
+
+    $componentWithUrl = Echoo::make('audio')
+        ->disk('public')
+        ->directory('recordings')
+        ->model($recordWithUrl);
+
+    $urlProperty = new ReflectionProperty($componentWithUrl, 'dehydrateStateUsing');
+    $urlProperty->setAccessible(true);
+    $urlModifier = $urlProperty->getValue($componentWithUrl)->bindTo($componentWithUrl, $componentWithUrl);
+
+    expect($urlModifier(null))->toBeNull();
+});
+
+it('handles storage existence exception when checking existing stored audio path', function () {
+    $mockDisk = Mockery::mock(FilesystemAdapter::class);
+    $mockDisk->shouldReceive('exists')
+        ->with('recordings/existing.wav')
+        ->andThrow(new UnableToCheckFileExistence);
+
+    Storage::shouldReceive('disk')
+        ->with('s3')
+        ->andReturn($mockDisk);
+
+    $component = Echoo::make('audio')->disk('s3')->directory('recordings');
+
+    $validator = Validator::make(
+        ['audio' => 'recordings/existing.wav'],
+        ['audio' => $component->getValidationRules()],
+    );
+
+    expect($validator->fails())->toBeTrue();
 });
